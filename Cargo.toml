@@ -1,0 +1,33 @@
+[package]
+name = "mac-app-updater"
+version = "0.1.0"
+edition = "2024"
+# The oldest Rust that builds it (let chains); rust-toolchain.toml pins the one used.
+rust-version = "1.88"
+description = "Self-update for a Mac app released on GitHub as a signed, notarized disk image"
+license = "MIT"
+repository = "https://github.com/eugene-tea/mac-app-updater"
+keywords = ["macos", "updater", "self-update", "github-releases", "notarization"]
+categories = ["os::macos-apis"]
+
+[package.metadata.docs.rs]
+default-target = "aarch64-apple-darwin"
+
+[features]
+# Builds for testing an update without GitHub: a version to offer and a local disk image
+# are read from the environment, and a locally signed app trusts its own signature. Never
+# in a release.
+update-test = []
+
+[dependencies]
+serde_json = "1"
+regex = "1"
+tracing = "0.1"
+libc = "0.2"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+block2 = "0.6"
+dispatch2 = "0.3"
+
+[dev-dependencies]
+tempfile = "3"

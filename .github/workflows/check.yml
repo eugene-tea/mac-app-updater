@@ -1,0 +1,31 @@
+# `make check` on Apple silicon for every push and pull request: the unit tests, clippy and
+# the documentation. No secrets, no signing; nothing here downloads or installs an app.
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Toolchain (rust-toolchain.toml)
+        # Installs the pinned version; an older rustup installs it on `rustup show` instead.
+        run: rustup toolchain install || rustup show
+      - name: Check
+        run: make check CARGO="cargo --locked"
