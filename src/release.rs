@@ -283,30 +283,6 @@ pub fn notes_summary(body: &str) -> String {
     text
 }
 
-/// The title and text for a newer release. `install` says what installing does here, in a
-/// sentence of the app's own (it can replace itself), or why this copy cannot (it offers the
-/// download).
-pub fn available_text(release: &Release, current: &Version, install: Result<&str, &str>) -> (String, String) {
-    let name = app().name;
-    let mut text = format!("{name} {} is available — you have {current}.", release.version);
-    let (Ok(more) | Err(more)) = install;
-    if !more.is_empty() {
-        text.push(' ');
-        text.push_str(more);
-    }
-    let notes = notes_summary(&release.notes);
-    if !notes.is_empty() {
-        text.push_str("\n\n");
-        text.push_str(&notes);
-    }
-    (format!("A new version of {name} is available"), text)
-}
-
-/// The title and text when nothing is newer.
-pub fn up_to_date_text(current: &Version) -> (String, String) {
-    ("You’re up to date".to_string(), format!("{} {current} is the newest version available.", app().name))
-}
-
 /// The running app's version.
 pub fn current() -> Version {
     Version::parse(app().version).unwrap_or(Version { major: 0, minor: 0, patch: 0, pre: Vec::new() })
@@ -510,15 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn the_alert_texts_name_both_versions() {
-        let r = parse_release(JSON).expect("parses");
-        let (title, text) = available_text(&r, &v("1.1.0"), Ok("It opens again when it is in."));
-        assert_eq!(title, "A new version of Example App is available");
-        assert!(text.contains("Example App 1.2.0 is available — you have 1.1.0. It opens again when it is in."));
-        assert!(text.ends_with("• See the guide"), "the notes' summary follows");
-        let (_, manual) = available_text(&r, &v("1.1.0"), Err("It can't replace itself here."));
-        assert!(manual.contains("you have 1.1.0. It can't replace itself here."));
-        assert!(up_to_date_text(&v("1.1.0")).1.contains("1.1.0"));
+    fn the_running_version_is_the_one_the_app_gave() {
         assert_eq!(current().to_string(), "1.1.0", "the version the app gave, not this crate's");
     }
 }

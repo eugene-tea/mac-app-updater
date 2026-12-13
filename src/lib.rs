@@ -8,7 +8,9 @@
 //!   after the app quit. The helper puts the old app back if anything fails.
 //!
 //! When to check, what to show and when to install are the app's own business: the crate
-//! has no timer and no window.
+//! has no timer and no window, and no sentence meant for a person. What happened comes back
+//! as a value ([`install::Refusal`], [`updater::Failure`], [`updater::Note`]) for the app to
+//! say in its own words; a `detail` beside one, and what a type prints, are for the log.
 //!
 //! An app says who it is once, before anything else here is called ([`set_app`]), and runs
 //! [`updater::run_helper`] when it is started with [`HELPER_FLAG`] as its first argument.

@@ -57,7 +57,7 @@ use objc2_foundation::{
     NSURLSessionDelegate, NSURLSessionTask, NSURLSessionTaskDelegate,
 };
 
-use crate::install::{
+use crate::install::{Rejection, 
     self, Assessment, Candidate, ExchangeError, HelperArgs, Place, Refusal, StaleWork, SwapOps, SwapOutcome, Trust,
 };
 use crate::release::{self, Release, Version};
@@ -424,7 +424,51 @@ pub enum PrepareError {
     /// manual install.
     Manual(Refusal, PathBuf),
     /// It failed (download, mount, verification); nothing was replaced.
-    Failed(String),
+    Failed(Failure),
+}
+
+/// What failed while an update was made ready. The app says it to the person in its own
+/// words, by [`Failure::cause`]; `detail` is for the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub cause: Cause,
+    /// What exactly went wrong, as a tool or the system put it: for the log, not for a
+    /// person.
+    pub detail: String,
+}
+
+/// The kind of thing that failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cause {
+    /// The disk image did not arrive: the network, GitHub's answer, or its size.
+    Download,
+    /// The disk image could not be opened, or has no app in it.
+    DiskImage,
+    /// What was downloaded is not an update this app accepts: the reason says which proof
+    /// it failed (another developer, not notarized, not newer).
+    Rejected(Rejection),
+    /// Something on this Mac: the running app's own signature could not be read, or the
+    /// copy could not be put beside it.
+    Local,
+}
+
+impl Failure {
+    fn new(cause: Cause, detail: impl Into<String>) -> Self {
+        Self { cause, detail: detail.into() }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    /// For the log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.cause {
+            Cause::Download => write!(f, "the download failed: {}", self.detail),
+            Cause::DiskImage => write!(f, "the disk image cannot be used: {}", self.detail),
+            Cause::Rejected(why) if self.detail.is_empty() => write!(f, "refused: {why}"),
+            Cause::Rejected(why) => write!(f, "refused: {why} ({})", self.detail),
+            Cause::Local => write!(f, "{}", self.detail),
+        }
+    }
 }
 
 /// How long a disk image kept for a manual install stays: it is opened in the Finder at
@@ -534,9 +578,10 @@ fn prepare_blocking(release: &Release) -> Result<Prepared, PrepareError> {
     if old > 0 {
         tracing::info!(folders = old, "update: removed the disk images kept for earlier manual installs");
     }
-    let trust = own_trust().map_err(|r| PrepareError::Failed(format!("{r:?}")))?;
+    let local = |detail: String| PrepareError::Failed(Failure::new(Cause::Local, detail));
+    let trust = own_trust().map_err(|r| local(format!("{r:?}")))?;
     let target = can_install();
-    let dir = private_dir().map_err(PrepareError::Failed)?;
+    let dir = private_dir().map_err(local)?;
     let result = prepare_in(release, &trust, target, &dir);
     // The private folder goes, unless its disk image is kept for a manual install.
     if !matches!(result, Err(PrepareError::Manual(..))) {
@@ -546,27 +591,28 @@ fn prepare_blocking(release: &Release) -> Result<Prepared, PrepareError> {
 }
 
 fn prepare_in(release: &Release, trust: &Trust, target: Result<PathBuf, Refusal>, dir: &Path) -> Result<Prepared, PrepareError> {
-    let failed = PrepareError::Failed;
+    let failed = |cause: Cause, detail: String| PrepareError::Failed(Failure::new(cause, detail));
+    let rejected = |why: Rejection, detail: &str| PrepareError::Failed(Failure::new(Cause::Rejected(why), detail));
     if let Ok(target) = &target
         && let Some(prepared) = staged_already(release, trust, target)
     {
         return Ok(prepared);
     }
-    let dmg = fetch(release, dir).map_err(failed)?;
+    let dmg = fetch(release, dir).map_err(|e| failed(Cause::Download, e))?;
     tracing::info!(version = %release.version, "update: downloaded; verifying");
     if trust.strict {
         let team = trust.team_id.as_deref().unwrap_or_default();
         let dmg_id = format!("{}{DMG_IDENTIFIER_SUFFIX}", trust.bundle_id);
         verify_signature(&dmg, &install::developer_id_requirement(&dmg_id, team))
-            .map_err(|e| failed(format!("the disk image is not signed by us: {e}")))?;
+            .map_err(|e| rejected(Rejection::Signature(e), "the disk image's own signature"))?;
     }
     let current = release::current();
-    let mounted = Mounted::attach(&dmg, &dir.join("mnt")).map_err(failed)?;
+    let mounted = Mounted::attach(&dmg, &dir.join("mnt")).map_err(|e| failed(Cause::DiskImage, e))?;
     let inside = mounted.0.join(bundle_name());
     if !std::fs::symlink_metadata(&inside).is_ok_and(|m| m.is_dir()) {
-        return Err(failed(format!("the disk image has no {}", bundle_name())));
+        return Err(failed(Cause::DiskImage, format!("the disk image has no {}", bundle_name())));
     }
-    let version = install::judge(trust, &candidate(&inside, trust), &current).map_err(|r| failed(r.to_string()))?;
+    let version = install::judge(trust, &candidate(&inside, trust), &current).map_err(|r| rejected(r, ""))?;
     tracing::info!(%version, "update: the app on the disk image is verified");
     let target = match target {
         Ok(t) => t,
@@ -575,26 +621,26 @@ fn prepare_in(release: &Release, trust: &Trust, target: Result<PathBuf, Refusal>
             return Err(PrepareError::Manual(r, dmg));
         }
     };
-    let (work, staged) = install::staging_paths(&target).ok_or_else(|| failed("no folder for the copy".into()))?;
-    remove_any(&work).map_err(|e| failed(format!("cannot clear {}: {e}", work.display())))?;
-    std::fs::create_dir(&work).map_err(|e| failed(format!("cannot make {}: {e}", work.display())))?;
+    let (work, staged) = install::staging_paths(&target).ok_or_else(|| failed(Cause::Local, "no folder for the copy".into()))?;
+    remove_any(&work).map_err(|e| failed(Cause::Local, format!("cannot clear {}: {e}", work.display())))?;
+    std::fs::create_dir(&work).map_err(|e| failed(Cause::Local, format!("cannot make {}: {e}", work.display())))?;
     let copied = tool("/usr/bin/ditto", &[inside.as_os_str(), staged.as_os_str()], TOOL_TIMEOUT);
     drop(mounted);
     match copied {
         Ok((true, _)) => {}
         Ok((false, text)) => {
             let _ = remove_any(&work);
-            return Err(failed(format!("cannot copy the new version: {}", text.trim())));
+            return Err(failed(Cause::Local, format!("cannot copy the new version: {}", text.trim())));
         }
         Err(e) => {
             let _ = remove_any(&work);
-            return Err(failed(e));
+            return Err(failed(Cause::Local, e));
         }
     }
     // The copy that will be installed, judged again: what was checked is what goes in.
     if let Err(r) = install::judge(trust, &candidate(&staged, trust), &current) {
         let _ = remove_any(&work);
-        return Err(failed(format!("the copy did not verify: {r}")));
+        return Err(rejected(r, "the copy beside the installed app"));
     }
     clear_quarantine(&staged);
     let helper = helper_args(&target, &staged, &version, trust);
@@ -805,12 +851,91 @@ fn note_path() -> PathBuf {
     (app().state_dir)().join(NOTE_FILE)
 }
 
+/// What the helper leaves when an update did not go in, or not cleanly: what happened
+/// and where things are. The app says it to the person at its next launch, in its own
+/// words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    /// The version that was to be installed.
+    pub version: String,
+    pub left: Left,
+    /// What exactly failed, as the step put it: for the log, not for a person.
+    pub detail: String,
+}
+
+/// How the helper left things.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Left {
+    /// The app did not quit in time. Nothing was replaced: `current` is still installed.
+    DidNotQuit { current: String },
+    /// A step failed and the old version was put back: `current` is still installed.
+    PutBack { current: String },
+    /// The new version is in place, but it did not answer after it was installed and would
+    /// not quit. The previous version is kept at `old`.
+    NotAnswering { old: PathBuf },
+    /// The new version is in place and may not have installed cleanly. The previous version
+    /// is kept at `old`.
+    Unsure { old: PathBuf },
+    /// The new version is not installed and the previous one could not be put back: it is
+    /// at `old`, and belongs at `target`.
+    Stranded { old: PathBuf, target: PathBuf },
+    /// A note the helper of an earlier version wrote, which was a sentence of its own.
+    Earlier(String),
+}
+
+impl Note {
+    /// The note as the helper writes it to the file.
+    fn written(&self) -> String {
+        let path = |p: &Path| p.to_string_lossy().into_owned();
+        let (left, current, old, target) = match &self.left {
+            Left::DidNotQuit { current } => ("did-not-quit", Some(current.clone()), None, None),
+            Left::PutBack { current } => ("put-back", Some(current.clone()), None, None),
+            Left::NotAnswering { old } => ("not-answering", None, Some(path(old)), None),
+            Left::Unsure { old } => ("unsure", None, Some(path(old)), None),
+            Left::Stranded { old, target } => ("stranded", None, Some(path(old)), Some(path(target))),
+            Left::Earlier(text) => return text.clone(),
+        };
+        serde_json::json!({ "left": left, "version": self.version, "detail": self.detail, "current": current, "old": old, "target": target })
+            .to_string()
+    }
+
+    /// The note in the file's `text`. What is not a note of this form is an earlier
+    /// version's, kept as it was written; nothing at all is no note.
+    fn read(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let earlier = || Some(Note { version: String::new(), left: Left::Earlier(text.to_owned()), detail: String::new() });
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else { return earlier() };
+        let word = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let place = |key: &str| word(key).map(PathBuf::from);
+        let left = match (word("left").as_deref(), word("current"), place("old"), place("target")) {
+            (Some("did-not-quit"), Some(current), _, _) => Left::DidNotQuit { current },
+            (Some("put-back"), Some(current), _, _) => Left::PutBack { current },
+            (Some("not-answering"), _, Some(old), _) => Left::NotAnswering { old },
+            (Some("unsure"), _, Some(old), _) => Left::Unsure { old },
+            (Some("stranded"), _, Some(old), Some(target)) => Left::Stranded { old, target },
+            _ => return earlier(),
+        };
+        Some(Note { version: word("version").unwrap_or_default(), left, detail: word("detail").unwrap_or_default() })
+    }
+}
+
 /// The note the helper left (an update that did not go in), removed once read.
-pub fn take_note() -> Option<String> {
+pub fn take_note() -> Option<Note> {
     let path = note_path();
     let text = std::fs::read_to_string(&path).ok()?;
     let _ = std::fs::remove_file(&path);
-    Some(text.trim().to_string()).filter(|t| !t.is_empty())
+    Note::read(&text)
+}
+
+/// Leaves `left` for the app's next launch.
+fn leave_note(version: &str, left: Left, detail: &str) {
+    let note = Note { version: version.to_owned(), left, detail: detail.to_owned() };
+    if let Err(e) = std::fs::write(note_path(), note.written()) {
+        tracing::error!("updater: the note for the next launch could not be written: {e}");
+    }
 }
 
 fn alive(pid: u32) -> bool {
@@ -1111,7 +1236,6 @@ fn reopen_by_bundle_id() -> Result<(), String> {
 /// the verified copy (module docs). The app says who it is ([`crate::set_app`]) and starts
 /// its own log before it calls this.
 pub fn run_helper(args: &[String]) -> ExitCode {
-    let name = app().name;
     let args = match HelperArgs::parse(args) {
         Ok(a) => a,
         Err(e) => {
@@ -1127,10 +1251,7 @@ pub fn run_helper(args: &[String]) -> ExitCode {
             tracing::error!("updater: the app did not quit; nothing replaced");
             let _ = remove_any(args.staged.parent().unwrap_or(&args.staged));
             let current = plist_value(&args.target, "CFBundleShortVersionString").unwrap_or_default();
-            let _ = std::fs::write(
-                note_path(),
-                format!("{name} {} could not be installed (the app did not quit in time), so you still have {current}.", args.version),
-            );
+            leave_note(&args.version, Left::DidNotQuit { current }, "the app did not quit in time");
             return ExitCode::FAILURE;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -1146,46 +1267,20 @@ pub fn run_helper(args: &[String]) -> ExitCode {
             // nothing but the new copy.
             tracing::error!(?step, why, ?relaunched, "updater: not installed; the old version is back");
             let _ = remove_any(args.staged.parent().unwrap_or(&args.staged));
-            let _ = std::fs::write(
-                note_path(),
-                format!("{name} {} could not be installed ({why}), so you still have {}.", args.version, current()),
-            );
+            leave_note(&args.version, Left::PutBack { current: current() }, why);
         }
         SwapOutcome::RollbackFailed { step, why, undo } => {
-            let old = args.staged.display();
-            tracing::error!(?step, why, undo, %old, "updater: not installed, and the old version could not be put back; it is kept");
-            let note = if undo == install::NEW_APP_STILL_RUNS {
-                format!(
-                    "{name} {} did not answer after it was installed ({why}) and would not quit, so it was left in place. The previous version is kept at {old}. If something is wrong, quit it and download it again from GitHub.",
-                    args.version
-                )
-            } else {
-                format!(
-                    "{name} {} may not have installed cleanly ({why}). The previous version is kept at {old}. If something is wrong, download it again from GitHub.",
-                    args.version
-                )
-            };
-            let _ = std::fs::write(note_path(), note);
+            let old = args.staged.clone();
+            tracing::error!(?step, why, undo, old = %old.display(), "updater: not installed, and the old version could not be put back; it is kept");
+            let left = if undo == install::NEW_APP_STILL_RUNS { Left::NotAnswering { old } } else { Left::Unsure { old } };
+            leave_note(&args.version, left, why);
         }
         SwapOutcome::Stranded { step, why, old, new, relaunched } => {
             let at = |p: &Place| p.path(&args.target, &args.staged);
             let (old, new) = (at(old), at(new));
             tracing::error!(?step, why, old = %old.display(), new = %new.display(), ?relaunched, "updater: the exchange stopped part way; both copies are kept");
-            let note = if new == args.target {
-                format!(
-                    "{name} {} may not have installed cleanly ({why}). The previous version is kept at {}. If something is wrong, download it again from GitHub.",
-                    args.version,
-                    old.display()
-                )
-            } else {
-                format!(
-                    "{name} {} could not be installed ({why}), and the previous version could not be put back: it is at {}. Move it to {}, or download {name} again from GitHub.",
-                    args.version,
-                    old.display(),
-                    args.target.display()
-                )
-            };
-            let _ = std::fs::write(note_path(), note);
+            let left = if new == args.target { Left::Unsure { old } } else { Left::Stranded { old, target: args.target.clone() } };
+            leave_note(&args.version, left, why);
         }
     }
     if relaunch_failed(&outcome) {
@@ -1207,6 +1302,38 @@ pub fn run_helper(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_comes_back_as_it_was_left_and_an_earlier_versions_is_kept_in_its_words() {
+        let old = PathBuf::from("/Applications/.Example App update/Example App.app");
+        let target = PathBuf::from("/Applications/Example App.app");
+        for left in [
+            Left::DidNotQuit { current: "1.1.0".into() },
+            Left::PutBack { current: "1.1.0".into() },
+            Left::NotAnswering { old: old.clone() },
+            Left::Unsure { old: old.clone() },
+            Left::Stranded { old: old.clone(), target: target.clone() },
+        ] {
+            let note = Note { version: "1.2.0".into(), left, detail: "the new version did not start".into() };
+            assert_eq!(Note::read(&note.written()), Some(note));
+        }
+        // Nothing in the file is no note; a sentence, or a note of a form not known here, is
+        // handed on whole and never dropped.
+        assert_eq!(Note::read("  \n"), None);
+        let said = |text: &str| Note::read(text).map(|note| note.left);
+        assert_eq!(said("Example App 1.2.0 could not be installed."), Some(Left::Earlier("Example App 1.2.0 could not be installed.".into())));
+        assert_eq!(said(r#"{"left":"something-new","version":"1.2.0"}"#), Some(Left::Earlier(r#"{"left":"something-new","version":"1.2.0"}"#.into())));
+        assert_eq!(said(r#"{"left":"stranded","old":"/a"}"#).map(|left| matches!(left, Left::Earlier(_))), Some(true), "a place is missing");
+    }
+
+    #[test]
+    fn a_failure_says_its_cause_apart_from_its_detail() {
+        let download = Failure::new(Cause::Download, "GitHub answered HTTP 503");
+        assert_eq!(download.to_string(), "the download failed: GitHub answered HTTP 503");
+        let refused = Failure::new(Cause::Rejected(Rejection::NotDeveloperId), "");
+        assert_eq!(refused.to_string(), "refused: it is not signed with a Developer ID");
+        assert_eq!(refused.cause, Cause::Rejected(Rejection::NotDeveloperId));
+    }
 
     /// Release builds trust only a Developer ID signature and never read the test hooks.
     /// A pid given to another process (another start time) is not the app.

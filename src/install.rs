@@ -131,23 +131,6 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// One sentence for the person.
-    pub fn sentence(&self) -> String {
-        let name = app().name;
-        match self {
-            Refusal::NotABundle | Refusal::NotDeveloperId | Refusal::NoOwnSignature(_) => {
-                "This copy can't install updates itself; download the new version instead.".into()
-            }
-            Refusal::Translocated | Refusal::OnDiskImage => {
-                format!("Move {name} to your Applications folder so it can update itself; for now, download the new version.")
-            }
-            Refusal::NotWritable(dir) => format!(
-                "{name} can't replace itself in {} (no permission there), so the new version's disk image opens instead: drag {name} to Applications.",
-                dir.display()
-            ),
-        }
-    }
-
     /// Whether the verified disk image is worth opening for a manual install (the app could
     /// check it but cannot put it in place).
     pub fn opens_disk_image(&self) -> bool {
@@ -891,9 +874,6 @@ Runtime Version=26.0.0";
         );
         assert_eq!(install_target(Path::new("/Users/me/src/target/release"), true), Err(Refusal::NotABundle));
         assert_eq!(install_target(Path::new("/Applications/Other.app"), true), Err(Refusal::NotABundle), "only our own bundle name");
-        for r in [Refusal::NotABundle, Refusal::Translocated, Refusal::NotWritable(PathBuf::from("/Applications")), Refusal::NotDeveloperId] {
-            assert!(r.sentence().ends_with('.'), "{r:?}");
-        }
         let (work, staged) = staging_paths(ok).expect("paths");
         assert_eq!(work, PathBuf::from("/Applications/.Example App update"));
         assert_eq!(staged, PathBuf::from("/Applications/.Example App update/Example App.app"));

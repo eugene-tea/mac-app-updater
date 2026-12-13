@@ -82,15 +82,25 @@ updater::prepare(release, |result| match result {
         updater::hand_off(&prepared, true); // open the new version after the swap
         quit_the_app();
     }
-    Err(error) => show(error),
+    Err(PrepareError::Manual(refusal, disk_image)) => by_hand(refusal, disk_image),
+    Err(PrepareError::Failed(failure)) => say(failure.cause), // failure.detail is for the log
 });
 
 // On the way out, as the last thing before the process exits:
 updater::launch_pending_helper();
 
 // At the next start: what the helper has to say, if an update did not go in.
-if let Some(note) = updater::take_note() { show(note); }
+if let Some(note) = updater::take_note() { say(note.left); }
 ```
+
+## Every sentence is the app's
+
+The crate shows nothing and words nothing for a person. What happened comes back as a
+value: why this copy cannot replace itself (`install::Refusal`), what failed while an
+update was made ready (`updater::Failure`, by its `Cause`), how the helper left things
+(`updater::Note`, by its `Left`). The app says each in its own words and its own language.
+A `detail` beside a value, and what a type prints with `{}`, are for the log: they may quote
+a tool or the system and are not written to be read by a person.
 
 `App::running` is how the helper learns that the new version really runs: it asks the
 running app for its process ID and version (over a socket, from a file the app writes when
