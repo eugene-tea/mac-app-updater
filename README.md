@@ -97,7 +97,8 @@ if let Some(note) = updater::take_note() { say(note.left); }
 
 The crate shows nothing and words nothing for a person. What happened comes back as a
 value: why this copy cannot replace itself (`install::Refusal`), what failed while an
-update was made ready (`updater::Failure`, by its `Cause`), how the helper left things
+update was made ready (`updater::Failure`, by its `Cause`: for a download that was refused,
+what was refused and why), how the helper left things
 (`updater::Note`, by its `Left`). The app says each in its own words and its own language.
 A `detail` beside a value, and what a type prints with `{}`, are for the log: they may quote
 a tool or the system and are not written to be read by a person.

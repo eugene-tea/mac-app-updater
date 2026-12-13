@@ -444,12 +444,24 @@ pub enum Cause {
     Download,
     /// The disk image could not be opened, or has no app in it.
     DiskImage,
-    /// What was downloaded is not an update this app accepts: the reason says which proof
-    /// it failed (another developer, not notarized, not newer).
-    Rejected(Rejection),
+    /// What was downloaded is not an update this app accepts: `what` was refused, and `why`
+    /// says which proof it failed (another developer, not notarized, not newer).
+    Rejected { what: Refused, why: Rejection },
     /// Something on this Mac: the running app's own signature could not be read, or the
     /// copy could not be put beside it.
     Local,
+}
+
+/// What of a download was held to the proofs and refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The disk image itself: its own signature.
+    DiskImage,
+    /// The app on the disk image.
+    App,
+    /// The copy of that app put beside the installed one, which is judged again before it
+    /// may go in.
+    StagedCopy,
 }
 
 impl Failure {
@@ -464,8 +476,14 @@ impl std::fmt::Display for Failure {
         match &self.cause {
             Cause::Download => write!(f, "the download failed: {}", self.detail),
             Cause::DiskImage => write!(f, "the disk image cannot be used: {}", self.detail),
-            Cause::Rejected(why) if self.detail.is_empty() => write!(f, "refused: {why}"),
-            Cause::Rejected(why) => write!(f, "refused: {why} ({})", self.detail),
+            Cause::Rejected { what, why } => {
+                let what = match what {
+                    Refused::DiskImage => "the disk image",
+                    Refused::App => "the app on the disk image",
+                    Refused::StagedCopy => "the copy beside the installed app",
+                };
+                write!(f, "{what} was refused: {why}")
+            }
             Cause::Local => write!(f, "{}", self.detail),
         }
     }
@@ -592,7 +610,7 @@ fn prepare_blocking(release: &Release) -> Result<Prepared, PrepareError> {
 
 fn prepare_in(release: &Release, trust: &Trust, target: Result<PathBuf, Refusal>, dir: &Path) -> Result<Prepared, PrepareError> {
     let failed = |cause: Cause, detail: String| PrepareError::Failed(Failure::new(cause, detail));
-    let rejected = |why: Rejection, detail: &str| PrepareError::Failed(Failure::new(Cause::Rejected(why), detail));
+    let rejected = |what: Refused, why: Rejection| PrepareError::Failed(Failure::new(Cause::Rejected { what, why }, ""));
     if let Ok(target) = &target
         && let Some(prepared) = staged_already(release, trust, target)
     {
@@ -604,7 +622,7 @@ fn prepare_in(release: &Release, trust: &Trust, target: Result<PathBuf, Refusal>
         let team = trust.team_id.as_deref().unwrap_or_default();
         let dmg_id = format!("{}{DMG_IDENTIFIER_SUFFIX}", trust.bundle_id);
         verify_signature(&dmg, &install::developer_id_requirement(&dmg_id, team))
-            .map_err(|e| rejected(Rejection::Signature(e), "the disk image's own signature"))?;
+            .map_err(|e| rejected(Refused::DiskImage, Rejection::Signature(e)))?;
     }
     let current = release::current();
     let mounted = Mounted::attach(&dmg, &dir.join("mnt")).map_err(|e| failed(Cause::DiskImage, e))?;
@@ -612,7 +630,7 @@ fn prepare_in(release: &Release, trust: &Trust, target: Result<PathBuf, Refusal>
     if !std::fs::symlink_metadata(&inside).is_ok_and(|m| m.is_dir()) {
         return Err(failed(Cause::DiskImage, format!("the disk image has no {}", bundle_name())));
     }
-    let version = install::judge(trust, &candidate(&inside, trust), &current).map_err(|r| rejected(r, ""))?;
+    let version = install::judge(trust, &candidate(&inside, trust), &current).map_err(|r| rejected(Refused::App, r))?;
     tracing::info!(%version, "update: the app on the disk image is verified");
     let target = match target {
         Ok(t) => t,
@@ -640,7 +658,7 @@ fn prepare_in(release: &Release, trust: &Trust, target: Result<PathBuf, Refusal>
     // The copy that will be installed, judged again: what was checked is what goes in.
     if let Err(r) = install::judge(trust, &candidate(&staged, trust), &current) {
         let _ = remove_any(&work);
-        return Err(rejected(r, "the copy beside the installed app"));
+        return Err(rejected(Refused::StagedCopy, r));
     }
     clear_quarantine(&staged);
     let helper = helper_args(&target, &staged, &version, trust);
@@ -1330,9 +1348,11 @@ mod tests {
     fn a_failure_says_its_cause_apart_from_its_detail() {
         let download = Failure::new(Cause::Download, "GitHub answered HTTP 503");
         assert_eq!(download.to_string(), "the download failed: GitHub answered HTTP 503");
-        let refused = Failure::new(Cause::Rejected(Rejection::NotDeveloperId), "");
-        assert_eq!(refused.to_string(), "refused: it is not signed with a Developer ID");
-        assert_eq!(refused.cause, Cause::Rejected(Rejection::NotDeveloperId));
+        // What was refused is a value beside why, never a word in the detail.
+        let refused = Failure::new(Cause::Rejected { what: Refused::StagedCopy, why: Rejection::NotDeveloperId }, "");
+        assert_eq!(refused.to_string(), "the copy beside the installed app was refused: it is not signed with a Developer ID");
+        assert_eq!(refused.cause, Cause::Rejected { what: Refused::StagedCopy, why: Rejection::NotDeveloperId });
+        assert!(refused.detail.is_empty());
     }
 
     /// Release builds trust only a Developer ID signature and never read the test hooks.
